@@ -1,0 +1,14 @@
+Django>=5.1,<6.1
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+django-cors-headers>=4.4
+Pillow>=10.4
+cryptography>=43.0
+pypdf>=5.0
+python-dotenv>=1.0
+boto3>=1.35
+django-storages>=1.14
+# Optional heavy AI/OCR packages (app has built-in fallbacks when omitted):
+# sentence-transformers>=3.0
+# pytesseract>=0.3.13
+# psycopg[binary]>=3.2
