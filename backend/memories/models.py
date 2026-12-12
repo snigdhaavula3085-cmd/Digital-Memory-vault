@@ -9,25 +9,6 @@ def memory_upload_path(instance, filename: str) -> str:
     return f"vault/user_{instance.user_id}/{instance.memory_type}/{filename}"
 
 
-class Collection(models.Model):
-    """User-defined album/category such as Birthdays, Family Moments, Travel Experiences."""
-
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="collections")
-    name = models.CharField(max_length=120)
-    description = models.TextField(blank=True, default="")
-    color = models.CharField(max_length=20, default="#6366f1")
-    icon = models.CharField(max_length=40, default="folder")
-    is_favorite = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        unique_together = ("user", "name")
-        ordering = ["-is_favorite", "name"]
-
-    def __str__(self) -> str:
-        return f"{self.name} ({self.user.email})"
-
-
 class Tag(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="tags")
     name = models.CharField(max_length=64)
@@ -46,14 +27,14 @@ class Memory(models.Model):
     class MemoryType(models.TextChoices):
         PHOTO = "photo", "Photograph"
         VIDEO = "video", "Video"
-        VOICE = "voice", "Voice Recording"
-        NOTE = "note", "Personal Note"
+        AUDIO = "audio", "Audio Recording"
+        DOCUMENT = "document", "Document / PDF"
         DIARY = "diary", "Diary Entry"
-        DOCUMENT = "document", "Document"
+        NOTE = "note", "Personal Note"
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="memories")
     collection = models.ForeignKey(
-        Collection, on_delete=models.SET_NULL, null=True, blank=True, related_name="memories"
+        "collections.Collection", on_delete=models.SET_NULL, null=True, blank=True, related_name="memories"
     )
     tags = models.ManyToManyField(Tag, blank=True, related_name="memories")
 
@@ -70,14 +51,18 @@ class Memory(models.Model):
     mime_type = models.CharField(max_length=120, blank=True, default="")
     file_size_bytes = models.BigIntegerField(default=0)
 
-    # Capture / event metadata
+    # Capture / event & EXIF metadata
     captured_date = models.DateField(default=timezone.localdate, db_index=True)
+    captured_time = models.TimeField(null=True, blank=True)
+    exif_metadata = models.JSONField(default=dict, blank=True)
     location = models.CharField(max_length=180, blank=True, default="")
+    category = models.CharField(max_length=60, blank=True, default="")
     mood = models.CharField(max_length=60, blank=True, default="")
 
     # Organization & lifecycle
     is_favorite = models.BooleanField(default=False)
     is_archived = models.BooleanField(default=False)
+    is_hidden_from_rewind = models.BooleanField(default=False)
     is_deleted = models.BooleanField(default=False)
     deleted_at = models.DateTimeField(null=True, blank=True)
 
@@ -86,6 +71,7 @@ class Memory(models.Model):
     ai_summary = models.TextField(blank=True, default="")
     ocr_text = models.TextField(blank=True, default="")
     ai_suggested_tags = models.JSONField(default=list, blank=True)
+    ai_model_info = models.CharField(max_length=120, blank=True, default="")
     embedding_vector = models.JSONField(default=list, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -118,6 +104,7 @@ class Memory(models.Model):
                 self.ai_summary,
                 self.ocr_text,
                 self.location,
+                self.category,
                 self.mood,
                 self.memory_type,
                 col_name,
@@ -160,56 +147,3 @@ class ShareLink(models.Model):
         if self.expires_at and timezone.now() >= self.expires_at:
             return False
         return True
-
-
-class Reminder(models.Model):
-    """Smart reminder for birthdays, anniversaries, reunions, and personal milestones."""
-
-    class Category(models.TextChoices):
-        BIRTHDAY = "birthday", "Birthday"
-        ANNIVERSARY = "anniversary", "Anniversary"
-        REUNION = "reunion", "Reunion"
-        EVENT = "event", "Important Event"
-        OCCASION = "occasion", "Personal Occasion"
-
-    class Recurrence(models.TextChoices):
-        NONE = "none", "One-time"
-        WEEKLY = "weekly", "Weekly"
-        MONTHLY = "monthly", "Monthly"
-        YEARLY = "yearly", "Yearly"
-
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="reminders")
-    memory = models.ForeignKey(Memory, on_delete=models.SET_NULL, null=True, blank=True, related_name="reminders")
-    title = models.CharField(max_length=200)
-    notes = models.TextField(blank=True, default="")
-    category = models.CharField(max_length=24, choices=Category.choices, default=Category.OCCASION)
-    remind_date = models.DateField(db_index=True)
-    recurrence = models.CharField(max_length=16, choices=Recurrence.choices, default=Recurrence.YEARLY)
-    notify_days_before = models.PositiveSmallIntegerField(default=1)
-    is_completed = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ["remind_date", "title"]
-
-
-class Notification(models.Model):
-    """In-app smart notifications for On This Day flashbacks and upcoming reminders."""
-
-    class Kind(models.TextChoices):
-        ON_THIS_DAY = "on_this_day", "On This Day"
-        REMINDER = "reminder", "Smart Reminder"
-        SYSTEM = "system", "System"
-
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notifications")
-    memory = models.ForeignKey(Memory, on_delete=models.SET_NULL, null=True, blank=True)
-    reminder = models.ForeignKey(Reminder, on_delete=models.SET_NULL, null=True, blank=True)
-    kind = models.CharField(max_length=20, choices=Kind.choices, default=Kind.SYSTEM)
-    title = models.CharField(max_length=200)
-    message = models.TextField()
-    is_read = models.BooleanField(default=False)
-    dedupe_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ["-created_at"]

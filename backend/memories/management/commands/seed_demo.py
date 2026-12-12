@@ -1,10 +1,12 @@
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from memories.ai_engine import enrich_memory_ai
-from memories.models import Collection, Memory, Reminder, Tag
+from ai_services.services import enrich_memory_ai
+from collections.models import Collection
+from memories.models import Memory, Tag
+from reminders.models import Reminder
 
 User = get_user_model()
 
@@ -17,7 +19,7 @@ def _safe_years_ago(base: date, years: int) -> date:
 
 
 class Command(BaseCommand):
-    help = "Creates a demo user with rich sample memories, On This Day flashbacks, and reminders."
+    help = "Creates a demo user with sample memories, On This Day flashbacks, and reminders."
 
     def handle(self, *args, **options):
         user, created = User.objects.get_or_create(
@@ -35,19 +37,24 @@ class Command(BaseCommand):
             user.save()
 
         col_specs = [
-            ("Birthdays", "Birthday celebrations, cakes, and wishes", "#ec4899", "cake", True),
-            ("Family Moments", "Precious time with family", "#f59e0b", "heart", True),
-            ("Friendships", "Unforgettable hangout memories", "#10b981", "users", False),
-            ("Travel Experiences", "Trips, road adventures, and destinations", "#3b82f6", "plane", True),
-            ("College Life", "Campus memories, classes, and farewells", "#8b5cf6", "graduation-cap", True),
-            ("Special Occasions", "Milestones, anniversaries, and achievements", "#ef4444", "sparkles", False),
+            ("Childhood", "Early memories, school days, and family albums", "#8b5cf6", "sparkles", "childhood", False),
+            ("Family", "Precious moments with family and loved ones", "#ec4899", "heart", "family", True),
+            ("Friends", "Unforgettable hangouts and celebrations", "#10b981", "users", "friends", True),
+            ("College", "Campus milestones, hostels, and farewells", "#6366f1", "graduation-cap", "college", True),
+            ("Travel", "Trips, road adventures, and destinations", "#3b82f6", "plane", "travel", True),
         ]
         cols = {}
-        for name, desc, color, icon, fav in col_specs:
+        for name, desc, color, icon, cat_type, fav in col_specs:
             col, _ = Collection.objects.get_or_create(
                 user=user,
                 name=name,
-                defaults={"description": desc, "color": color, "icon": icon, "is_favorite": fav},
+                defaults={
+                    "description": desc,
+                    "color": color,
+                    "icon": icon,
+                    "category_type": cat_type,
+                    "is_favorite": fav,
+                },
             )
             cols[name] = col
 
@@ -56,8 +63,10 @@ class Command(BaseCommand):
             {
                 "title": "Sunset Walk at Baga Beach, Goa",
                 "memory_type": "photo",
-                "collection": cols["Travel Experiences"],
+                "collection": cols["Travel"],
+                "category": "Travel",
                 "captured_date": _safe_years_ago(today, 1),
+                "captured_time": time(17, 45),
                 "location": "Goa",
                 "mood": "Peaceful",
                 "description": "Watched the golden sunset over the Arabian Sea with friends during our December getaway.",
@@ -68,8 +77,10 @@ class Command(BaseCommand):
             {
                 "title": "College Farewell Night & Signing Shirts",
                 "memory_type": "diary",
-                "collection": cols["College Life"],
+                "collection": cols["College"],
+                "category": "College",
                 "captured_date": _safe_years_ago(today, 3),
+                "captured_time": time(20, 15),
                 "location": "University Auditorium",
                 "mood": "Nostalgic",
                 "content_text": (
@@ -84,8 +95,10 @@ class Command(BaseCommand):
             {
                 "title": "First Hackathon Trophy Celebration",
                 "memory_type": "note",
-                "collection": cols["Special Occasions"],
+                "collection": cols["College"],
+                "category": "College",
                 "captured_date": _safe_years_ago(today, 5),
+                "captured_time": time(23, 30),
                 "location": "Innovation Lab",
                 "mood": "Joyful",
                 "content_text": (
@@ -98,8 +111,10 @@ class Command(BaseCommand):
             {
                 "title": "December Road Trip to Coorg",
                 "memory_type": "photo",
-                "collection": cols["Friendships"],
+                "collection": cols["Friends"],
+                "category": "Travel",
                 "captured_date": date(today.year - 1, 12, 18) if today.month == 12 else today - timedelta(days=45),
+                "captured_time": time(8, 30),
                 "location": "Coorg",
                 "mood": "Joyful",
                 "description": "Misty coffee estates, bonfire music, and early morning waterfalls with the gang.",
@@ -110,8 +125,10 @@ class Command(BaseCommand):
             {
                 "title": "Grandma's Secret Recipe Handwritten Note",
                 "memory_type": "document",
-                "collection": cols["Family Moments"],
+                "collection": cols["Family"],
+                "category": "Family",
                 "captured_date": today - timedelta(days=12),
+                "captured_time": time(14, 10),
                 "location": "Home Kitchen",
                 "mood": "Grateful",
                 "description": "Preserved family cardamom halwa recipe scanned for safekeeping.",
@@ -133,7 +150,7 @@ class Command(BaseCommand):
             for t in tag_names:
                 tag_obj, _ = Tag.objects.get_or_create(user=user, name=t)
                 mem.tags.add(tag_obj)
-            enrich_memory_ai(mem, run_ai=True)
+            enrich_memory_ai(mem, run_ai=True, explicit_date_provided=True)
             mem.save()
             created_count += 1
 
@@ -144,6 +161,7 @@ class Command(BaseCommand):
             defaults={
                 "category": Reminder.Category.REUNION,
                 "recurrence": Reminder.Recurrence.YEARLY,
+                "remind_time": time(19, 0),
                 "notify_days_before": 7,
                 "notes": "Book dinner table and bring printed throwback photos.",
             },
@@ -155,6 +173,7 @@ class Command(BaseCommand):
             defaults={
                 "category": Reminder.Category.BIRTHDAY,
                 "recurrence": Reminder.Recurrence.YEARLY,
+                "remind_time": time(9, 0),
                 "notify_days_before": 5,
                 "notes": "Prepare family memory slideshow from the vault.",
             },

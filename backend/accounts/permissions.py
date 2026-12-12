@@ -9,12 +9,12 @@ class IsAdminRole(BasePermission):
         return bool(user and user.is_authenticated and (user.role == "ADMIN" or user.is_superuser))
 
 
-class IsOwnerOrAdmin(BasePermission):
-    """Enforces strict memory privacy: only the owning user (or admin on admin-scoped views) may access."""
+class IsOwner(BasePermission):
+    """Enforces strict privacy by default: only the owning user may access their personal records."""
 
     def has_object_permission(self, request, view, obj):
         user = request.user
         if not user or not user.is_authenticated:
             return False
         owner = getattr(obj, "user", None)
-        return owner == user or user.role == "ADMIN" or user.is_superuser
+        return owner == user

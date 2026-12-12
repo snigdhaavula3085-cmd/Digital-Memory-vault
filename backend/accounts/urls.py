@@ -10,12 +10,20 @@ from .views import (
     PasswordResetRequestView,
     ProfileView,
     RegisterView,
+    TwoFactorDisableView,
+    TwoFactorLoginView,
+    TwoFactorSetupView,
+    TwoFactorVerifySetupView,
     VaultTokenObtainPairView,
 )
 
 urlpatterns = [
     path("register/", RegisterView.as_view(), name="auth-register"),
     path("login/", VaultTokenObtainPairView.as_view(), name="auth-login"),
+    path("2fa/login/", TwoFactorLoginView.as_view(), name="auth-2fa-login"),
+    path("2fa/setup/", TwoFactorSetupView.as_view(), name="auth-2fa-setup"),
+    path("2fa/verify-setup/", TwoFactorVerifySetupView.as_view(), name="auth-2fa-verify-setup"),
+    path("2fa/disable/", TwoFactorDisableView.as_view(), name="auth-2fa-disable"),
     path("refresh/", TokenRefreshView.as_view(), name="auth-refresh"),
     path("logout/", LogoutView.as_view(), name="auth-logout"),
     path("profile/", ProfileView.as_view(), name="auth-profile"),

@@ -6,10 +6,11 @@ from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 ALLOWED_EXTENSIONS = {
-    "photo": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"},
+    "photo": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"},
     "video": {".mp4", ".webm", ".mov", ".avi", ".mkv"},
-    "voice": {".mp3", ".wav", ".ogg", ".webm", ".m4a", ".aac"},
-    "document": {".pdf", ".txt", ".md", ".csv", ".doc", ".docx"},
+    "audio": {".mp3", ".wav", ".ogg", ".webm", ".m4a", ".aac", ".flac"},
+    "voice": {".mp3", ".wav", ".ogg", ".webm", ".m4a", ".aac", ".flac"},
+    "document": {".pdf", ".txt", ".md", ".csv", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp"},
 }
 
 ALL_ALLOWED_EXTENSIONS = set().union(*ALLOWED_EXTENSIONS.values())
@@ -28,12 +29,11 @@ def validate_uploaded_file(uploaded_file, memory_type: str | None = None) -> tup
 
     _, ext = os.path.splitext(uploaded_file.name or "")
     ext = ext.lower()
-    if ext not in ALL_ALLOWED_EXTENSIONS:
-        raise ValidationError(f"Unsupported file extension '{ext}'.")
+    if not ext or ext not in ALL_ALLOWED_EXTENSIONS:
+        raise ValidationError(f"Unsupported file extension '{ext or 'none'}'.")
 
     if memory_type in ALLOWED_EXTENSIONS and ext not in ALLOWED_EXTENSIONS[memory_type]:
-        # Allow .webm for both video and voice
-        if not (memory_type == "voice" and ext == ".webm"):
+        if not (memory_type in ("audio", "voice") and ext == ".webm"):
             raise ValidationError(f"File extension '{ext}' is not valid for memory type '{memory_type}'.")
 
     mime_type, _ = mimetypes.guess_type(uploaded_file.name)

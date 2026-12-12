@@ -24,7 +24,12 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
     "accounts",
+    "collections.apps.CollectionsConfig",
     "memories",
+    "reminders",
+    "notifications",
+    "ai_services",
+    "analytics",
 ]
 
 MIDDLEWARE = [
@@ -57,8 +62,10 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"
 
-USE_POSTGRES = os.getenv("USE_POSTGRES", "False").lower() in ("true", "1", "yes")
+# Database configuration: PostgreSQL primary, optional SQLite fallback for quick local/CI runs
+USE_POSTGRES = os.getenv("USE_POSTGRES", "True").lower() in ("true", "1", "yes")
 if USE_POSTGRES:
     DATABASES = {
         "default": {
@@ -88,7 +95,7 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 LANGUAGE_CODE = "en-us"
-TIME_ZONE = "UTC"
+TIME_ZONE = os.getenv("TIME_ZONE", "UTC")
 USE_I18N = True
 USE_TZ = True
 
@@ -122,10 +129,12 @@ else:
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
+    o.strip()
+    for o in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
 ]
 CORS_ALLOW_CREDENTIALS = True
 
@@ -148,9 +157,35 @@ SIMPLE_JWT = {
     "AUTH_HEADER_TYPES": ("Bearer",),
 }
 
+# Email settings (optional SMTP for reminders & password recovery)
+EMAIL_HOST = os.getenv("EMAIL_HOST", "")
+if EMAIL_HOST:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+    EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
+    EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() in ("true", "1", "yes")
+    EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
+    EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "Digital Memory Vault <noreply@memoryvault.local>")
+
 # Upload & Vault Config
 MAX_UPLOAD_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "50"))
 DEFAULT_STORAGE_QUOTA_BYTES = int(os.getenv("DEFAULT_STORAGE_QUOTA_BYTES", str(500 * 1024 * 1024)))
 VAULT_ENCRYPTION_KEY = os.getenv("VAULT_ENCRYPTION_KEY", "")
+
+# AI & OCR Configuration
 USE_SENTENCE_TRANSFORMERS = os.getenv("USE_SENTENCE_TRANSFORMERS", "False").lower() in ("true", "1", "yes")
 SENTENCE_TRANSFORMER_MODEL = os.getenv("SENTENCE_TRANSFORMER_MODEL", "all-MiniLM-L6-v2")
+
+AI_VISION_PROVIDER = os.getenv("AI_VISION_PROVIDER", "local")  # local | openai_compatible | gemini
+AI_VISION_API_KEY = os.getenv("AI_VISION_API_KEY", "")
+AI_VISION_MODEL = os.getenv("AI_VISION_MODEL", "gpt-4o-mini")
+AI_VISION_BASE_URL = os.getenv("AI_VISION_BASE_URL", "https://api.openai.com/v1")
+
+AI_TEXT_PROVIDER = os.getenv("AI_TEXT_PROVIDER", "local")  # local | openai_compatible | gemini
+AI_TEXT_API_KEY = os.getenv("AI_TEXT_API_KEY", "")
+AI_TEXT_MODEL = os.getenv("AI_TEXT_MODEL", "gpt-4o-mini")
+AI_TEXT_BASE_URL = os.getenv("AI_TEXT_BASE_URL", "https://api.openai.com/v1")
+
+TESSERACT_CMD = os.getenv("TESSERACT_CMD", "")

@@ -1,10 +1,10 @@
+import calendar
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date
 import json
 
 from django.contrib.auth.hashers import check_password
-from django.db.models import Count, Q, Sum
-from django.db.models.functions import TruncMonth
+from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -14,92 +14,13 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsOwnerOrAdmin
-from .ai_engine import compute_embedding, semantic_rank_memories, summarize_text
-from .models import Collection, Memory, Notification, Reminder, ShareLink, Tag
-from .serializers import (
-    CollectionSerializer,
-    MemorySerializer,
-    NotificationSerializer,
-    ReminderSerializer,
-    ShareLinkSerializer,
-    TagSerializer,
-)
-
-
-def _generate_smart_notifications_for_user(user) -> None:
-    """Generates deduped On This Day & upcoming Smart Reminder notifications."""
-    today = timezone.localdate()
-
-    # 1. On This Day notifications
-    if user.enable_on_this_day_notifications:
-        flashbacks = Memory.objects.filter(
-            user=user,
-            is_deleted=False,
-            captured_date__month=today.month,
-            captured_date__day=today.day,
-            captured_date__year__lt=today.year,
-        ).order_by("-captured_date")
-
-        for mem in flashbacks[:5]:
-            years_ago = today.year - mem.captured_date.year
-            year_label = "1 year ago" if years_ago == 1 else f"{years_ago} years ago"
-            dedupe = f"otd:{user.id}:{today.isoformat()}:{mem.id}"
-            if not Notification.objects.filter(user=user, dedupe_key=dedupe).exists():
-                if mem.location:
-                    msg = f"You visited {mem.location} {year_label} today ({mem.title})."
-                else:
-                    msg = f"Your special memory '{mem.title}' from {year_label} today is waiting for you."
-                Notification.objects.create(
-                    user=user,
-                    memory=mem,
-                    kind=Notification.Kind.ON_THIS_DAY,
-                    title=f"Memory Rewind · {year_label.title()}",
-                    message=msg,
-                    dedupe_key=dedupe,
-                )
-
-    # 2. Upcoming Smart Reminder notifications
-    if user.enable_reminder_notifications:
-        active_reminders = Reminder.objects.filter(user=user, is_completed=False)
-        for rem in active_reminders:
-            target_date = rem.remind_date
-            if rem.recurrence == Reminder.Recurrence.YEARLY:
-                try:
-                    target_date = date(today.year, rem.remind_date.month, rem.remind_date.day)
-                except ValueError:
-                    target_date = date(today.year, rem.remind_date.month, 28)
-                if target_date < today:
-                    try:
-                        target_date = date(today.year + 1, rem.remind_date.month, rem.remind_date.day)
-                    except ValueError:
-                        target_date = date(today.year + 1, rem.remind_date.month, 28)
-
-            days_until = (target_date - today).days
-            if 0 <= days_until <= rem.notify_days_before:
-                dedupe = f"rem:{user.id}:{target_date.isoformat()}:{rem.id}"
-                if not Notification.objects.filter(user=user, dedupe_key=dedupe).exists():
-                    when_str = "today" if days_until == 0 else ("tomorrow" if days_until == 1 else f"in {days_until} days")
-                    Notification.objects.create(
-                        user=user,
-                        reminder=rem,
-                        memory=rem.memory,
-                        kind=Notification.Kind.REMINDER,
-                        title=f"Upcoming {rem.get_category_display()}: {rem.title}",
-                        message=f"'{rem.title}' is coming up {when_str} ({target_date.strftime('%b %d, %Y')}).",
-                        dedupe_key=dedupe,
-                    )
-
-
-class CollectionViewSet(viewsets.ModelViewSet):
-    serializer_class = CollectionSerializer
-    permission_classes = (permissions.IsAuthenticated, IsOwnerOrAdmin)
-
-    def get_queryset(self):
-        return Collection.objects.filter(user=self.request.user)
-
-    def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+from accounts.permissions import IsOwner
+from ai_services.services import analyze_image, compute_embedding, summarize_text
+from collections.models import Collection
+from notifications.services import generate_smart_notifications_for_user
+from reminders.models import Reminder
+from .models import Memory, ShareLink, Tag
+from .serializers import MemorySerializer, ShareLinkSerializer, TagSerializer
 
 
 class TagListView(generics.ListAPIView):
@@ -111,7 +32,7 @@ class TagListView(generics.ListAPIView):
 
 class MemoryViewSet(viewsets.ModelViewSet):
     serializer_class = MemorySerializer
-    permission_classes = (permissions.IsAuthenticated, IsOwnerOrAdmin)
+    permission_classes = (permissions.IsAuthenticated, IsOwner)
     parser_classes = (MultiPartParser, FormParser, JSONParser)
 
     def get_queryset(self):
@@ -132,7 +53,7 @@ class MemoryViewSet(viewsets.ModelViewSet):
 
             mem_type = self.request.query_params.get("type")
             if mem_type:
-                qs = qs.filter(memory_type=mem_type)
+                qs = qs.filter(memory_type="audio" if mem_type == "voice" else mem_type)
 
             collection_id = self.request.query_params.get("collection")
             if collection_id:
@@ -142,9 +63,20 @@ class MemoryViewSet(viewsets.ModelViewSet):
             if tag:
                 qs = qs.filter(tags__name__iexact=tag.strip())
 
+            category = self.request.query_params.get("category")
+            if category:
+                qs = qs.filter(category__iexact=category.strip())
+
             favorite = self.request.query_params.get("favorite")
             if favorite == "true":
                 qs = qs.filter(is_favorite=True)
+
+            date_from = self.request.query_params.get("date_from")
+            if date_from:
+                qs = qs.filter(captured_date__gte=date_from)
+            date_to = self.request.query_params.get("date_to")
+            if date_to:
+                qs = qs.filter(captured_date__lte=date_to)
 
             q = self.request.query_params.get("q", "").strip()
             if q:
@@ -157,6 +89,17 @@ class MemoryViewSet(viewsets.ModelViewSet):
                     | Q(location__icontains=q)
                     | Q(tags__name__icontains=q)
                 ).distinct()
+
+            allowed_orders = {
+                "-captured_date": ("-captured_date", "-created_at"),
+                "captured_date": ("captured_date", "created_at"),
+                "-created_at": ("-created_at",),
+                "created_at": ("created_at",),
+                "title": ("title",),
+                "-title": ("-title",),
+            }
+            ordering = self.request.query_params.get("ordering", "-captured_date")
+            qs = qs.order_by(*allowed_orders.get(ordering, ("-captured_date", "-created_at")))
         return qs
 
     def destroy(self, request, *args, **kwargs):
@@ -194,6 +137,13 @@ class MemoryViewSet(viewsets.ModelViewSet):
         memory.save(update_fields=["is_archived"])
         return Response({"id": memory.id, "is_archived": memory.is_archived})
 
+    @action(detail=True, methods=["post"], url_path="toggle-rewind-hide")
+    def toggle_rewind_hide(self, request, pk=None):
+        memory = self.get_object()
+        memory.is_hidden_from_rewind = not memory.is_hidden_from_rewind
+        memory.save(update_fields=["is_hidden_from_rewind"])
+        return Response({"id": memory.id, "is_hidden_from_rewind": memory.is_hidden_from_rewind})
+
     @action(detail=True, methods=["post"], url_path="ai-summarize")
     def ai_summarize(self, request, pk=None):
         memory = self.get_object()
@@ -201,10 +151,24 @@ class MemoryViewSet(viewsets.ModelViewSet):
         nlp = summarize_text(source_text)
         if nlp["summary"]:
             memory.ai_summary = nlp["summary"]
-        if nlp["mood"]:
+        if nlp["mood"] and not memory.mood:
             memory.mood = nlp["mood"]
         if nlp["suggested_tags"]:
             memory.ai_suggested_tags = list(dict.fromkeys((memory.ai_suggested_tags or []) + nlp["suggested_tags"]))[:8]
+        memory.embedding_vector = compute_embedding(memory.searchable_corpus())
+        memory.save()
+        return Response(MemorySerializer(memory, context={"request": request}).data)
+
+    @action(detail=True, methods=["post"], url_path="ai-describe")
+    def ai_describe(self, request, pk=None):
+        memory = self.get_object()
+        if not memory.file:
+            return Response({"detail": "No image file attached to this memory."}, status=400)
+        with memory.file.open("rb") as f:
+            info = analyze_image(f, title=memory.title, location=memory.location, mime_type=memory.mime_type or "image/jpeg")
+        if info["caption"]:
+            memory.ai_caption = info["caption"]
+            memory.ai_model_info = info.get("provider", "local")
         memory.embedding_vector = compute_embedding(memory.searchable_corpus())
         memory.save()
         return Response(MemorySerializer(memory, context={"request": request}).data)
@@ -227,28 +191,8 @@ class MemoryViewSet(viewsets.ModelViewSet):
         return Response(ShareLinkSerializer(link).data, status=status.HTTP_201_CREATED)
 
 
-class SemanticSearchView(APIView):
-    """Natural-language AI semantic search across all user memories."""
-
-    def get(self, request):
-        query = request.query_params.get("q", "").strip()
-        qs = (
-            Memory.objects.filter(user=request.user, is_deleted=False)
-            .select_related("collection")
-            .prefetch_related("tags")
-        )
-        memories = list(qs)
-        ranked = semantic_rank_memories(query, memories, limit=30)
-        results = []
-        for mem, score in ranked:
-            item = MemorySerializer(mem, context={"request": request}).data
-            item["relevance_score"] = score
-            results.append(item)
-        return Response({"query": query, "count": len(results), "results": results})
-
-
 class OnThisDayView(APIView):
-    """Memory Rewind – On This Day: flashbacks from the same month/day in previous years."""
+    """Memory Rewind – On This Day: flashbacks from previous years with leap-year handling."""
 
     def get(self, request):
         date_str = request.query_params.get("date")
@@ -260,20 +204,27 @@ class OnThisDayView(APIView):
         else:
             ref_date = timezone.localdate()
 
-        _generate_smart_notifications_for_user(request.user)
+        include_hidden = request.query_params.get("include_hidden") == "true"
+        generate_smart_notifications_for_user(request.user)
+
+        date_filter = Q(captured_date__month=ref_date.month, captured_date__day=ref_date.day)
+        # Handle Feb 29 memories during non-leap years on Feb 28
+        if ref_date.month == 2 and ref_date.day == 28 and not calendar.isleap(ref_date.year):
+            date_filter |= Q(captured_date__month=2, captured_date__day=29)
 
         qs = (
             Memory.objects.filter(
+                date_filter,
                 user=request.user,
                 is_deleted=False,
-                captured_date__month=ref_date.month,
-                captured_date__day=ref_date.day,
                 captured_date__year__lt=ref_date.year,
             )
             .select_related("collection")
             .prefetch_related("tags")
             .order_by("-captured_date")
         )
+        if not include_hidden:
+            qs = qs.filter(is_hidden_from_rewind=False)
 
         grouped: dict[int, list] = defaultdict(list)
         for mem in qs:
@@ -292,10 +243,19 @@ class OnThisDayView(APIView):
                 }
             )
 
+        hidden_count = Memory.objects.filter(
+            date_filter,
+            user=request.user,
+            is_deleted=False,
+            is_hidden_from_rewind=True,
+            captured_date__year__lt=ref_date.year,
+        ).count()
+
         return Response(
             {
                 "reference_date": ref_date.isoformat(),
                 "total_flashbacks": sum(len(g["memories"]) for g in flashbacks),
+                "hidden_count": hidden_count,
                 "flashbacks": flashbacks,
             }
         )
@@ -306,8 +266,11 @@ class TimelineCalendarView(APIView):
 
     def get(self, request):
         today = timezone.localdate()
-        year = int(request.query_params.get("year", today.year))
-        month = int(request.query_params.get("month", today.month))
+        try:
+            year = int(request.query_params.get("year", today.year))
+            month = int(request.query_params.get("month", today.month))
+        except ValueError:
+            return Response({"detail": "Invalid year or month."}, status=400)
         day_filter = request.query_params.get("date")
 
         base_qs = (
@@ -324,7 +287,7 @@ class TimelineCalendarView(APIView):
         if day_filter:
             timeline_qs = base_qs.filter(captured_date=day_filter).order_by("-created_at")
         else:
-            timeline_qs = base_qs.order_by("-captured_date", "-created_at")[:60]
+            timeline_qs = base_qs.order_by("-captured_date", "-created_at")[:80]
 
         return Response(
             {
@@ -336,120 +299,8 @@ class TimelineCalendarView(APIView):
         )
 
 
-class DashboardStatsView(APIView):
-    """Personalized dashboard metrics, counts, storage usage, recent memories, and monthly chart data."""
-
-    def get(self, request):
-        user = request.user
-        _generate_smart_notifications_for_user(user)
-
-        active_qs = Memory.objects.filter(user=user, is_deleted=False)
-        type_counts_raw = active_qs.values("memory_type").annotate(count=Count("id"))
-        type_counts = {row["memory_type"]: row["count"] for row in type_counts_raw}
-
-        storage_used = active_qs.aggregate(total=Sum("file_size_bytes"))["total"] or 0
-        recent_memories = active_qs.select_related("collection").prefetch_related("tags").order_by("-created_at")[:6]
-        fav_collections = Collection.objects.filter(user=user, is_favorite=True)[:6]
-        if not fav_collections:
-            fav_collections = Collection.objects.filter(user=user)[:6]
-
-        # Monthly memory activity for the past 12 months
-        today = timezone.localdate()
-        start_month = (today.replace(day=1) - timedelta(days=330)).replace(day=1)
-        monthly_raw = (
-            active_qs.filter(captured_date__gte=start_month)
-            .annotate(month=TruncMonth("captured_date"))
-            .values("month")
-            .annotate(count=Count("id"))
-            .order_by("month")
-        )
-        monthly_map = {row["month"].strftime("%Y-%m"): row["count"] for row in monthly_raw if row["month"]}
-        monthly_activity = []
-        cursor = start_month
-        for _ in range(12):
-            key = cursor.strftime("%Y-%m")
-            monthly_activity.append(
-                {
-                    "month": cursor.strftime("%b %Y"),
-                    "key": key,
-                    "count": monthly_map.get(key, 0),
-                }
-            )
-            # Advance one month
-            if cursor.month == 12:
-                cursor = date(cursor.year + 1, 1, 1)
-            else:
-                cursor = date(cursor.year, cursor.month + 1, 1)
-
-        on_this_day_count = active_qs.filter(
-            captured_date__month=today.month,
-            captured_date__day=today.day,
-            captured_date__year__lt=today.year,
-        ).count()
-
-        unread_notifications = Notification.objects.filter(user=user, is_read=False).count()
-        upcoming_reminders = Reminder.objects.filter(user=user, is_completed=False).count()
-
-        return Response(
-            {
-                "total_memories": active_qs.count(),
-                "favorites_count": active_qs.filter(is_favorite=True).count(),
-                "archived_count": active_qs.filter(is_archived=True).count(),
-                "type_counts": {
-                    "photo": type_counts.get("photo", 0),
-                    "video": type_counts.get("video", 0),
-                    "voice": type_counts.get("voice", 0),
-                    "document": type_counts.get("document", 0),
-                    "note": type_counts.get("note", 0),
-                    "diary": type_counts.get("diary", 0),
-                },
-                "storage_used_bytes": storage_used,
-                "storage_quota_bytes": user.storage_quota_bytes,
-                "on_this_day_count": on_this_day_count,
-                "unread_notifications": unread_notifications,
-                "upcoming_reminders": upcoming_reminders,
-                "recent_memories": MemorySerializer(recent_memories, many=True, context={"request": request}).data,
-                "favorite_collections": CollectionSerializer(fav_collections, many=True).data,
-                "monthly_activity": monthly_activity,
-            }
-        )
-
-
-class ReminderViewSet(viewsets.ModelViewSet):
-    serializer_class = ReminderSerializer
-    permission_classes = (permissions.IsAuthenticated, IsOwnerOrAdmin)
-
-    def get_queryset(self):
-        return Reminder.objects.filter(user=self.request.user).select_related("memory")
-
-    def perform_create(self, serializer):
-        reminder = serializer.save(user=self.request.user)
-        _generate_smart_notifications_for_user(self.request.user)
-        return reminder
-
-
-class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = NotificationSerializer
-
-    def get_queryset(self):
-        _generate_smart_notifications_for_user(self.request.user)
-        return Notification.objects.filter(user=self.request.user)
-
-    @action(detail=True, methods=["post"])
-    def read(self, request, pk=None):
-        notif = get_object_or_404(Notification, pk=pk, user=request.user)
-        notif.is_read = True
-        notif.save(update_fields=["is_read"])
-        return Response(NotificationSerializer(notif).data)
-
-    @action(detail=False, methods=["post"], url_path="mark-all-read")
-    def mark_all_read(self, request):
-        Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
-        return Response({"detail": "All notifications marked as read."})
-
-
 class ShareLinkDetailView(APIView):
-    """Revoke or delete an existing share link owned by the user."""
+    """Revoke an existing share link owned by the user."""
 
     def delete(self, request, pk):
         link = get_object_or_404(ShareLink, pk=pk, created_by=request.user)
@@ -480,9 +331,7 @@ class SharedMemoryPublicView(APIView):
         link.save(update_fields=["view_count"])
 
         mem = link.memory
-        file_url = None
-        if mem.file:
-            file_url = request.build_absolute_uri(mem.file.url)
+        file_url = request.build_absolute_uri(mem.file.url) if mem.file else None
 
         return Response(
             {
@@ -510,11 +359,13 @@ class SharedMemoryPublicView(APIView):
 
 
 class BackupExportView(APIView):
-    """Exports the user's collections, memories (decrypted metadata/text), and reminders as JSON."""
+    """Exports the user's collections, memories, and reminders as JSON."""
 
     def get(self, request):
         user = request.user
-        collections = list(Collection.objects.filter(user=user).values("name", "description", "color", "icon", "is_favorite"))
+        collections = list(
+            Collection.objects.filter(user=user).values("name", "category_type", "description", "color", "icon", "is_favorite")
+        )
         reminders = list(
             Reminder.objects.filter(user=user).values(
                 "title", "notes", "category", "remind_date", "recurrence", "notify_days_before", "is_completed"
@@ -532,7 +383,9 @@ class BackupExportView(APIView):
                     "collection_name": mem.collection.name if mem.collection else None,
                     "tags": list(mem.tags.values_list("name", flat=True)),
                     "captured_date": mem.captured_date.isoformat(),
+                    "captured_time": mem.captured_time.isoformat() if mem.captured_time else None,
                     "location": mem.location,
+                    "category": mem.category,
                     "mood": mem.mood,
                     "is_favorite": mem.is_favorite,
                     "is_archived": mem.is_archived,
@@ -580,8 +433,9 @@ class BackupRestoreView(APIView):
                 user=user,
                 name=name,
                 defaults={
+                    "category_type": col_data.get("category_type", "custom"),
                     "description": col_data.get("description", ""),
-                    "color": col_data.get("color", "#6366f1"),
+                    "color": col_data.get("color", "#4f46e5"),
                     "icon": col_data.get("icon", "folder"),
                     "is_favorite": bool(col_data.get("is_favorite", False)),
                 },
@@ -599,8 +453,7 @@ class BackupRestoreView(APIView):
                 cap_date = date.fromisoformat(str(raw_date)[:10]) if raw_date else timezone.localdate()
             except ValueError:
                 cap_date = timezone.localdate()
-            exists = Memory.objects.filter(user=user, title=title, captured_date=cap_date, is_deleted=False).exists()
-            if exists:
+            if Memory.objects.filter(user=user, title=title, captured_date=cap_date, is_deleted=False).exists():
                 continue
             col_name = mem_data.get("collection_name")
             col = collection_map.get(col_name) if col_name else None
@@ -608,10 +461,11 @@ class BackupRestoreView(APIView):
                 user=user,
                 collection=col,
                 title=title,
-                memory_type=mem_data.get("memory_type", "note"),
+                memory_type="audio" if mem_data.get("memory_type") == "voice" else mem_data.get("memory_type", "note"),
                 description=mem_data.get("description", ""),
                 captured_date=cap_date,
                 location=mem_data.get("location", ""),
+                category=mem_data.get("category", ""),
                 mood=mem_data.get("mood", ""),
                 is_favorite=bool(mem_data.get("is_favorite", False)),
                 is_archived=bool(mem_data.get("is_archived", False)),
@@ -647,7 +501,7 @@ class BackupRestoreView(APIView):
                 remind_date=r_date,
                 defaults={
                     "notes": rem_data.get("notes", ""),
-                    "category": rem_data.get("category", "occasion"),
+                    "category": rem_data.get("category", "event"),
                     "recurrence": rem_data.get("recurrence", "yearly"),
                     "notify_days_before": int(rem_data.get("notify_days_before", 1)),
                     "is_completed": bool(rem_data.get("is_completed", False)),

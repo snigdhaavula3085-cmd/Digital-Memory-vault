@@ -8,7 +8,8 @@ pypdf>=5.0
 python-dotenv>=1.0
 boto3>=1.35
 django-storages>=1.14
-# Optional heavy AI/OCR packages (app has built-in fallbacks when omitted):
+psycopg[binary]>=3.2
+pytesseract>=0.3.13
+requests>=2.32
+# Optional heavy ML dependencies (see requirements-ai.txt for Sentence Transformers):
 # sentence-transformers>=3.0
-# pytesseract>=0.3.13
-# psycopg[binary]>=3.2

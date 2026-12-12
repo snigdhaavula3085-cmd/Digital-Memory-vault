@@ -2,21 +2,10 @@ from django.contrib.auth.hashers import make_password
 from django.db.models import Sum
 from rest_framework import serializers
 
-from .ai_engine import enrich_memory_ai
-from .models import Collection, Memory, Notification, Reminder, ShareLink, Tag
+from ai_services.services import compute_embedding, enrich_memory_ai
+from collections.models import Collection
+from .models import Memory, ShareLink, Tag
 from .storage import validate_uploaded_file
-
-
-class CollectionSerializer(serializers.ModelSerializer):
-    memory_count = serializers.SerializerMethodField()
-
-    class Meta:
-        model = Collection
-        fields = ("id", "name", "description", "color", "icon", "is_favorite", "memory_count", "created_at")
-        read_only_fields = ("id", "created_at", "memory_count")
-
-    def get_memory_count(self, obj) -> int:
-        return obj.memories.filter(is_deleted=False).count()
 
 
 class TagSerializer(serializers.ModelSerializer):
@@ -32,6 +21,9 @@ class MemorySerializer(serializers.ModelSerializer):
         required=False,
     )
     tag_names = serializers.SerializerMethodField(read_only=True)
+    collection = serializers.PrimaryKeyRelatedField(
+        queryset=Collection.objects.all(), required=False, allow_null=True
+    )
     collection_name = serializers.CharField(source="collection.name", read_only=True)
     collection_color = serializers.CharField(source="collection.color", read_only=True)
     content_text = serializers.CharField(required=False, allow_blank=True)
@@ -59,15 +51,20 @@ class MemorySerializer(serializers.ModelSerializer):
             "tags",
             "tag_names",
             "captured_date",
+            "captured_time",
+            "exif_metadata",
             "location",
+            "category",
             "mood",
             "is_favorite",
             "is_archived",
+            "is_hidden_from_rewind",
             "is_deleted",
             "ai_caption",
             "ai_summary",
             "ocr_text",
             "ai_suggested_tags",
+            "ai_model_info",
             "created_at",
             "updated_at",
         )
@@ -77,13 +74,17 @@ class MemorySerializer(serializers.ModelSerializer):
             "original_filename",
             "mime_type",
             "file_size_bytes",
-            "ai_caption",
-            "ai_summary",
-            "ocr_text",
+            "exif_metadata",
             "ai_suggested_tags",
+            "ai_model_info",
             "created_at",
             "updated_at",
         )
+
+    def validate_memory_type(self, value: str) -> str:
+        if value == "voice":
+            return Memory.MemoryType.AUDIO
+        return value
 
     def get_tag_names(self, obj) -> list[str]:
         return list(obj.tags.values_list("name", flat=True))
@@ -117,7 +118,7 @@ class MemorySerializer(serializers.ModelSerializer):
             or 0
         )
         if used + incoming_bytes > user.storage_quota_bytes:
-            raise serializers.ValidationError("Storage quota exceeded. Please free space or archive/delete old files.")
+            raise serializers.ValidationError("Storage quota exceeded. Please free space or delete old files.")
 
     def create(self, validated_data):
         request = self.context["request"]
@@ -126,6 +127,7 @@ class MemorySerializer(serializers.ModelSerializer):
         plaintext_content = validated_data.pop("content_text", "")
         encrypt_flag = validated_data.pop("encrypt_content", None)
         uploaded_file = validated_data.get("file")
+        explicit_date = bool(self.initial_data.get("captured_date"))
 
         if encrypt_flag is None:
             encrypt_flag = bool(
@@ -148,7 +150,12 @@ class MemorySerializer(serializers.ModelSerializer):
         memory.save()
         self._sync_tags(memory, user, tag_list)
 
-        enrich_memory_ai(memory, uploaded_file=uploaded_file, run_ai=user.auto_ai_enrichment)
+        enrich_memory_ai(
+            memory,
+            uploaded_file=uploaded_file,
+            run_ai=user.auto_ai_enrichment,
+            explicit_date_provided=explicit_date,
+        )
         memory.save()
         return memory
 
@@ -184,7 +191,15 @@ class MemorySerializer(serializers.ModelSerializer):
         instance.save()
         self._sync_tags(instance, user, tag_list)
 
-        enrich_memory_ai(instance, uploaded_file=uploaded_file, run_ai=user.auto_ai_enrichment)
+        if uploaded_file is not None:
+            enrich_memory_ai(
+                instance,
+                uploaded_file=uploaded_file,
+                run_ai=user.auto_ai_enrichment,
+                explicit_date_provided="captured_date" in validated_data,
+            )
+        else:
+            instance.embedding_vector = compute_embedding(instance.searchable_corpus())
         instance.save()
         return instance
 
@@ -220,31 +235,3 @@ class ShareLinkSerializer(serializers.ModelSerializer):
         if passcode:
             validated_data["passcode_hash"] = make_password(passcode)
         return super().create(validated_data)
-
-
-class ReminderSerializer(serializers.ModelSerializer):
-    memory_title = serializers.CharField(source="memory.title", read_only=True)
-
-    class Meta:
-        model = Reminder
-        fields = (
-            "id",
-            "memory",
-            "memory_title",
-            "title",
-            "notes",
-            "category",
-            "remind_date",
-            "recurrence",
-            "notify_days_before",
-            "is_completed",
-            "created_at",
-        )
-        read_only_fields = ("id", "created_at", "memory_title")
-
-
-class NotificationSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Notification
-        fields = ("id", "memory", "reminder", "kind", "title", "message", "is_read", "created_at")
-        read_only_fields = ("id", "memory", "reminder", "kind", "title", "message", "created_at")
