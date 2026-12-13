@@ -2,7 +2,7 @@ import axios, { AxiosError, InternalAxiosRequestConfig } from "axios";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
-  (window.location.port === "5173" ? "/api" : "http://127.0.0.1:8000/api");
+  (import.meta.env.DEV ? "/api" : "http://127.0.0.1:8000/api");
 
 export const ACCESS_TOKEN_KEY = "dmv_access_token";
 export const REFRESH_TOKEN_KEY = "dmv_refresh_token";
